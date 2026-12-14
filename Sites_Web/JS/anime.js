@@ -2,121 +2,137 @@ document.addEventListener('DOMContentLoaded', async () => {
     const canvas = document.getElementById('laptop-canvas');
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
-    const totalFrames = 62;
-    const fps = 30;
-    const frameInterval = 1000 / fps;
-    const framesBitmaps = [];
-    let currentFrame = 0;
-    let animationFrameId = null;
-    let lastDrawTime = 0;
-    let hasPlayed = false;
-    let isLoaded = false;
+
+    const MAX_WIDTH = 500;
+    const AHEAD = 4;
+    const FRAME_INTERVAL = 1000 / 30;
     const basePath = '/img/AnimationPCRDR';
-    const jsonPath = `${basePath}/Position.json`;
-    const binPath = `${basePath}/animation_pack.bin`;
-    const drawFrame = (frameIndex) => {
-        const bitmap = framesBitmaps[frameIndex];
-        if (!bitmap) return;
 
-        if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
-        }
+    let frames = [];
+    let pack = null;
+    let firstBitmap = null;
+    const cache = new Map();
+    let generation = 0;
+    let current = 0;
+    let rafId = null;
+    let lastTime = 0;
+    let hasPlayed = false;
+    const decode = (source, i) => {
+        const { offset, length } = frames[i];
+        return createImageBitmap(source.slice(offset, offset + length, 'image/webp'), {
+            resizeWidth: MAX_WIDTH,
+            resizeQuality: 'high'
+        });
+    };
 
+    const draw = (bitmap) => {
         ctx.clearRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(bitmap, 0, 0);
+        ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
     };
-    const resetToFirstFrame = () => {
-        if (animationFrameId) {
-            cancelAnimationFrame(animationFrameId);
-            animationFrameId = null;
-        }
-        currentFrame = 0;
-        hasPlayed = false;
-        if (framesBitmaps[0]) {
-            drawFrame(0);
+
+    const showFirstFrame = async (source) => {
+        firstBitmap = await decode(source, 0);
+        canvas.width = firstBitmap.width;
+        canvas.height = firstBitmap.height;
+        draw(firstBitmap);
+    };
+
+    const prefetch = () => {
+        const end = Math.min(current + AHEAD, frames.length);
+        for (let i = Math.max(current, 1); i < end; i++) {
+            if (cache.has(i)) continue;
+            cache.set(i, null);
+            const myGeneration = generation;
+            decode(pack, i)
+                .then((bitmap) => {
+                    if (myGeneration !== generation) return bitmap.close();
+                    cache.set(i, bitmap);
+                })
+                .catch(() => {
+                    if (myGeneration === generation) cache.set(i, false);
+                });
         }
     };
-    const playAnimation = (timestamp) => {
-        if (!lastDrawTime) lastDrawTime = timestamp;
-        const delta = timestamp - lastDrawTime;
-        if (delta >= frameInterval) {
-            drawFrame(currentFrame);
-            if (currentFrame >= totalFrames - 1) {
-                animationFrameId = null;
-                return;
+
+    const release = () => {
+        generation++;
+        cache.forEach((bitmap) => bitmap && bitmap.close());
+        cache.clear();
+    };
+
+    const tick = (timestamp) => {
+        const delta = timestamp - lastTime;
+        if (delta >= FRAME_INTERVAL) {
+            const bitmap = current === 0 ? firstBitmap : cache.get(current);
+            if (bitmap !== null && bitmap !== undefined) {
+                if (bitmap) {
+                    draw(bitmap);
+                    if (current !== 0) bitmap.close();
+                }
+                cache.delete(current);
+                current++;
+                lastTime = timestamp - (delta % FRAME_INTERVAL);
+                if (current >= frames.length) {
+                    rafId = null;
+                    return;
+                }
             }
-            currentFrame++;
-            lastDrawTime = timestamp - (delta % frameInterval);
+            prefetch();
         }
-  animationFrameId = requestAnimationFrame(playAnimation);
+        rafId = requestAnimationFrame(tick);
     };
-    const startAnimation = () => {
-        if (!isLoaded || hasPlayed || animationFrameId) return;
+
+    const start = () => {
+        if (hasPlayed) return;
         hasPlayed = true;
-        currentFrame = 0;
-        lastDrawTime = 0;
-        animationFrameId = requestAnimationFrame(playAnimation);
+        current = 0;
+        lastTime = 0;
+        rafId = requestAnimationFrame(tick);
     };
+
+    const reset = () => {
+        if (rafId) cancelAnimationFrame(rafId);
+        rafId = null;
+        hasPlayed = false;
+        current = 0;
+        release();
+        draw(firstBitmap);
+    };
+
     try {
-        const jsonRes = await fetch(jsonPath);
-        const framesData = await jsonRes.json();
-        const frameKeys = Object.keys(framesData);
-        const binRes = await fetch(binPath);
+        const jsonRes = await fetch(`${basePath}/Position.json`);
+        if (!jsonRes.ok) throw new Error(`Position.json : ${jsonRes.status}`);
+        frames = Object.values(await jsonRes.json());
+
+        const binRes = await fetch(`${basePath}/animation_pack.bin`);
+        if (!binRes.ok) throw new Error(`animation_pack.bin : ${binRes.status}`);
         const reader = binRes.body.getReader();
-        const contentLength = +binRes.headers.get('Content-Length');
-        let receivedLength = 0;
-        const chunks = [];
+        const firstEnd = frames[0].offset + frames[0].length;
+        let chunks = [];
+        let received = 0;
+
         while (true) {
             const { done, value } = await reader.read();
             if (done) break;
             chunks.push(value);
-            receivedLength += value.length;
-            const firstKey = frameKeys[0];
-            const firstInfo = framesData[firstKey];
-            const requiredLength = firstInfo.offset + firstInfo.length;
-            if (!framesBitmaps[0] && receivedLength >= requiredLength) {
-                const fullBuffer = concatenateChunks(chunks, receivedLength);
-                const slice = fullBuffer.slice(firstInfo.offset, firstInfo.offset + firstInfo.length);
-                const blob = new Blob([slice], { type: 'image/webp' });
-                framesBitmaps[0] = await createImageBitmap(blob);
-                drawFrame(0);
+            received += value.length;
+            if (!firstBitmap && received >= firstEnd) {
+                await showFirstFrame(new Blob(chunks));
             }
         }
-        const completeBuffer = concatenateChunks(chunks, receivedLength);
-        for (let i = 0; i < frameKeys.length; i++) {
-            const key = frameKeys[i];
-            const info = framesData[key];
-            if (i === 0 && framesBitmaps[0]) continue;
-            const slice = completeBuffer.slice(info.offset, info.offset + info.length);
-            const blob = new Blob([slice], { type: 'image/webp' });
-            framesBitmaps[i] = await createImageBitmap(blob);
-        }
-        isLoaded = true;
+
+        pack = new Blob(chunks);
+        chunks = null;
+        if (!firstBitmap) await showFirstFrame(pack);
     } catch (error) {
-        console.error("Erreur lors du chargement progressif du pack d'animation :", error);
+        console.error("Erreur lors du chargement du pack d'animation :", error);
+        return;
     }
-    function concatenateChunks(chunks, totalLength) {
-        const result = new Uint8Array(totalLength);
-        let position = 0;
-        for (let chunk of chunks) {
-            result.set(chunk, position);
-            position += chunk.length;
-        }
-        return result.buffer;
-    }
-    const observer = new IntersectionObserver((entries) => {
-        entries.forEach((entry) => {
-            if (entry.isIntersecting && entry.intersectionRatio >= 1) {
-                startAnimation();
-            } else if (!entry.isIntersecting || entry.intersectionRatio === 0) {
-                resetToFirstFrame();
-            }
-        });
-    }, {
-        threshold: [0, 1.0]
-    });
-   observer.observe(canvas);
+
+    new IntersectionObserver(([entry]) => {
+        if (entry.intersectionRatio >= 0.99) start();
+        else if (!entry.isIntersecting) reset();
+    }, { threshold: [0, 0.99] }).observe(canvas);
 });
 document.addEventListener('DOMContentLoaded', () => {
     const targets = document.querySelectorAll('.Animation');
